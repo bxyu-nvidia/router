@@ -918,6 +918,9 @@ impl VllmPDRouter {
                 RouterMetrics::record_pd_request_duration(path, duration);
                 // A rejected request never reached decode; preserve its status so
                 // managed admission does not mistake it for an uncertain drain.
+                if request_json.managed && pd_raw::is_capture_parent_rejection(&prefill_response) {
+                    return pd_raw::forward_capture_parent_rejection(prefill_response);
+                }
                 if prefill_status.is_client_error() {
                     return pd_raw::forward_response(prefill_response);
                 }
@@ -1344,6 +1347,10 @@ impl VllmPDRouter {
             RouterMetrics::record_pd_request(path);
             RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
             // No decode was dispatched for a rejected prefill request.
+            if original_request.managed && pd_raw::is_capture_parent_rejection(&prefill_response) {
+                return pd_raw::forward_capture_parent_rejection(prefill_response)
+                    .map_err(|message| PDRouterError::NetworkError { message });
+            }
             if prefill_status.is_client_error() {
                 return pd_raw::forward_response(prefill_response)
                     .map_err(|message| PDRouterError::NetworkError { message });
@@ -3209,12 +3216,14 @@ mod tests {
 
         for discovered in [false, true] {
             for (managed, streaming) in [(false, false), (false, true), (true, false)] {
-                for status in [
-                    StatusCode::BAD_REQUEST,
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    StatusCode::TOO_MANY_REQUESTS,
-                    StatusCode::INTERNAL_SERVER_ERROR,
+                for (status, missing_parent) in [
+                    (StatusCode::BAD_REQUEST, false),
+                    (StatusCode::UNPROCESSABLE_ENTITY, false),
+                    (StatusCode::TOO_MANY_REQUESTS, false),
+                    (StatusCode::INTERNAL_SERVER_ERROR, false),
+                    (StatusCode::INTERNAL_SERVER_ERROR, true),
                 ] {
+                    let request_scoped = status.is_client_error() || (managed && missing_parent);
                     let prefill_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let prefill_address = prefill_listener.local_addr().unwrap();
                     let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3223,7 +3232,11 @@ mod tests {
                     let calls = decode_calls.clone();
                     let prefill_app = axum::Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| async move {
                             if body["messages"][0]["content"] == "reject" {
-                                (status, [("content-type", "application/json"), ("retry-after", "7")], ERROR_BODY).into_response()
+                                let mut response = (status, [("content-type", "application/json"), ("retry-after", "7")], ERROR_BODY).into_response();
+                                if missing_parent {
+                                    response.headers_mut().insert("x-vllm-capture-error", "capture_parent_missing".parse().unwrap());
+                                }
+                                response
                             } else {
                                 Json(json!({"kv_transfer_params":{"remote_num_tokens":2,"nemo_rl_prefill_key":"stored-prefill"},"choices":[]})).into_response()
                             }
@@ -3313,14 +3326,20 @@ mod tests {
                         .await
                         .unwrap();
                     assert_eq!(response.status(), status);
-                    if status.is_client_error() {
+                    if request_scoped {
                         assert_eq!(response.headers()["content-type"], "application/json");
                         assert_eq!(response.headers()["retry-after"], "7");
+                    }
+                    if managed && missing_parent {
+                        assert_eq!(
+                            response.headers()["x-vllm-capture-error"],
+                            "capture_parent_missing"
+                        );
                     }
                     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                         .await
                         .unwrap();
-                    if status.is_client_error() {
+                    if request_scoped {
                         assert_eq!(bytes.as_ref(), ERROR_BODY.as_bytes());
                     } else {
                         assert!(std::str::from_utf8(&bytes).unwrap().contains(ERROR_BODY));
@@ -3332,7 +3351,7 @@ mod tests {
                     let response = app.clone().oneshot(request("ok", false)).await.unwrap();
                     assert_eq!(
                         response.status(),
-                        if status.is_client_error() {
+                        if request_scoped {
                             StatusCode::OK
                         } else {
                             StatusCode::SERVICE_UNAVAILABLE
@@ -3341,7 +3360,7 @@ mod tests {
                     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                         .await
                         .unwrap();
-                    if status.is_client_error() {
+                    if request_scoped {
                         assert_eq!(
                             serde_json::from_slice::<Value>(&bytes).unwrap()["choices"][0]
                                 ["message"]["content"],
@@ -3350,7 +3369,7 @@ mod tests {
                     }
                     assert_eq!(
                         decode_calls.load(Ordering::Relaxed),
-                        usize::from(status.is_client_error())
+                        usize::from(request_scoped)
                     );
                     let state_response = app
                         .oneshot(
@@ -3372,10 +3391,7 @@ mod tests {
                     )
                     .unwrap();
                     assert_eq!(state["state"]["active"], 0);
-                    assert_eq!(
-                        state["state"]["failure"].is_null(),
-                        status.is_client_error()
-                    );
+                    assert_eq!(state["state"]["failure"].is_null(), request_scoped);
                     prefill_server.abort();
                     decode_server.abort();
                 }

@@ -135,6 +135,24 @@ impl PdRequest {
     }
 }
 
+pub(crate) fn is_capture_parent_rejection(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::INTERNAL_SERVER_ERROR
+        && response
+            .headers()
+            .get("x-vllm-capture-error")
+            .is_some_and(|value| value == "capture_parent_missing")
+}
+
+pub(crate) fn forward_capture_parent_rejection(
+    response: reqwest::Response,
+) -> Result<Response, String> {
+    let mut response = forward_response(response)?;
+    response
+        .extensions_mut()
+        .insert(crate::pd_admission::CaptureParentRejected);
+    Ok(response)
+}
+
 /// Forward an engine response, including errors and acknowledged commit receipts.
 pub(crate) fn forward_response(response: reqwest::Response) -> Result<Response, String> {
     let mut builder = Response::builder().status(response.status());

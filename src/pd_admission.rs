@@ -346,7 +346,12 @@ pub async fn middleware(
         } else {
             next.run(request).await
         };
-        if response.status().is_server_error() {
+        if response.status().is_server_error()
+            && response
+                .extensions()
+                .get::<CaptureParentRejected>()
+                .is_none()
+        {
             admission
                 .gate
                 .fail("PD router returned a server error; drain is uncertain");
@@ -375,6 +380,10 @@ pub async fn middleware(
         .await
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
+
+/// Confirmed rejection before sequential managed prefill entered the scheduler.
+#[derive(Clone)]
+pub(crate) struct CaptureParentRejected;
 
 /// Stamp only small coordination fields. Token arrays never enter this service.
 async fn run_engine_capture(
@@ -1026,6 +1035,31 @@ mod tests {
         assert!(gate.set_version(7).is_err());
         gate.resume().unwrap();
         assert!(gate.set_version(9).is_err());
+    }
+
+    #[tokio::test]
+    async fn confirmed_parent_rejection_keeps_admission_and_refit_healthy() {
+        let gate = gate();
+        let app = app(
+            Some(gate.clone()),
+            Router::new().route(
+                "/v1/chat/completions",
+                post(|| async {
+                    let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    response.extensions_mut().insert(CaptureParentRejected);
+                    response
+                }),
+            ),
+        );
+        for _ in 0..2 {
+            let response = app.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            consume(response).await;
+        }
+        gate.pause().await.unwrap();
+        gate.set_version(9).unwrap();
+        gate.resume().unwrap();
+        assert!(gate.state.lock().failure.is_none());
     }
 
     #[tokio::test]
