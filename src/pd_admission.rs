@@ -349,7 +349,7 @@ pub async fn middleware(
         if response.status().is_server_error()
             && response
                 .extensions()
-                .get::<CaptureParentRejected>()
+                .get::<RequestScopedFailure>()
                 .is_none()
         {
             admission
@@ -381,9 +381,10 @@ pub async fn middleware(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Confirmed rejection before sequential managed prefill entered the scheduler.
+/// A managed request rejected before admission or with acknowledged decode abort.
+/// Only router-controlled paths may attach this marker; headers alone are insufficient.
 #[derive(Clone)]
-pub(crate) struct CaptureParentRejected;
+pub(crate) struct RequestScopedFailure;
 
 /// Stamp only small coordination fields. Token arrays never enter this service.
 async fn run_engine_capture(
@@ -1046,7 +1047,7 @@ mod tests {
                 "/v1/chat/completions",
                 post(|| async {
                     let mut response = StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                    response.extensions_mut().insert(CaptureParentRejected);
+                    response.extensions_mut().insert(RequestScopedFailure);
                     response
                 }),
             ),

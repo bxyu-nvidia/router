@@ -149,7 +149,7 @@ pub(crate) fn forward_capture_parent_rejection(
     let mut response = forward_response(response)?;
     response
         .extensions_mut()
-        .insert(crate::pd_admission::CaptureParentRejected);
+        .insert(crate::pd_admission::RequestScopedFailure);
     Ok(response)
 }
 
