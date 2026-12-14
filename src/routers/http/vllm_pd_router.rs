@@ -757,7 +757,7 @@ impl VllmPDRouter {
         }
 
         if managed {
-            return pd_raw::forward_response(decode_response);
+            return pd_raw::forward_response(decode_response).await;
         }
 
         if needs_logprobs && !is_streaming && decode_response.status().is_success() {
@@ -973,10 +973,10 @@ impl VllmPDRouter {
                 // A rejected request never reached decode; preserve its status so
                 // managed admission does not mistake it for an uncertain drain.
                 if request_json.managed && pd_raw::is_capture_parent_rejection(&prefill_response) {
-                    return pd_raw::forward_capture_parent_rejection(prefill_response);
+                    return pd_raw::forward_capture_parent_rejection(prefill_response).await;
                 }
                 if prefill_status.is_client_error() {
-                    return pd_raw::forward_response(prefill_response);
+                    return pd_raw::forward_response(prefill_response).await;
                 }
                 let error_body = prefill_response.text().await.unwrap_or_else(|error| {
                     format!("<failed to read error body: {}>", error_chain(&error))
@@ -1413,10 +1413,12 @@ impl VllmPDRouter {
             // No decode was dispatched for a rejected prefill request.
             if original_request.managed && pd_raw::is_capture_parent_rejection(&prefill_response) {
                 return pd_raw::forward_capture_parent_rejection(prefill_response)
+                    .await
                     .map_err(|message| PDRouterError::NetworkError { message });
             }
             if prefill_status.is_client_error() {
                 return pd_raw::forward_response(prefill_response)
+                    .await
                     .map_err(|message| PDRouterError::NetworkError { message });
             }
             let error_body = prefill_response.text().await.unwrap_or_else(|error| {
@@ -1653,6 +1655,7 @@ impl VllmPDRouter {
 
         if original_request.managed {
             return pd_raw::forward_response(decode_response)
+                .await
                 .map_err(|message| PDRouterError::NetworkError { message });
         }
 
@@ -3277,6 +3280,133 @@ mod tests {
                 assert!(error.contains(&url), "prefill endpoint was lost: {error}");
                 assert!(!error.contains("acknowledged prefill key"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_drain_finishes_before_slow_client_consumes_response() {
+        use crate::pd_admission::{self, PDAdmission};
+        use axum::{http::Request as HttpRequest, middleware::from_fn_with_state, routing::post};
+        use bytes::Bytes;
+        use std::{convert::Infallible, time::Duration};
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        // Real HTTP P/D servers and routing; only GPU execution is replaced.
+        // Keep the downstream body alive but unread to exercise backpressure.
+        for discovered in [false, true] {
+            let payload = Bytes::from(format!(
+                r#"{{"choices":[{{"message":{{"content":"{}"}}}}],"ng_commit_coords":{{"disposition":"staged"}}}}"#,
+                "x".repeat(2 * 1024 * 1024)
+            ));
+            let engine_payload = payload.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let engine_calls = calls.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let prefill_address = listener.local_addr().unwrap();
+            let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let decode_address = decode_listener.local_addr().unwrap();
+            let engine_app = axum::Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let payload = engine_payload.clone();
+                    engine_calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if body["nemo_rl_capture"]["phase"] == "prefill" {
+                            return Json(json!({"choices":[], "kv_transfer_params": {
+                                "nemo_rl_prefill_key":"stored-prefill"
+                            }}))
+                            .into_response();
+                        }
+                        // More than the admission bridge's eight queued chunks.
+                        let chunks: Vec<_> = (0..payload.len())
+                            .step_by(4096)
+                            .map(|offset| {
+                                Ok::<_, Infallible>(
+                                    payload.slice(offset..(offset + 4096).min(payload.len())),
+                                )
+                            })
+                            .collect();
+                        Response::new(Body::from_stream(futures_util::stream::iter(chunks)))
+                    }
+                }),
+            );
+            let decode_app = engine_app.clone();
+            let server =
+                tokio::spawn(async move { axum::serve(listener, engine_app).await.unwrap() });
+            let decode_server =
+                tokio::spawn(
+                    async move { axum::serve(decode_listener, decode_app).await.unwrap() },
+                );
+            let mut router = test_vllm_pd_router();
+            router.use_discovery = discovered;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                format!("http://{prefill_address}"),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                format!("http://{decode_address}"),
+                WorkerType::Decode,
+            ));
+            router.worker_registry().register(prefill.clone());
+            router.worker_registry().register(decode.clone());
+            router.service_registry.register_service(
+                prefill_address.to_string(),
+                "p".into(),
+                ServiceType::Prefill,
+            );
+            router.service_registry.register_service(
+                decode_address.to_string(),
+                "d".into(),
+                ServiceType::Decode,
+            );
+            let router = Arc::new(router);
+            let gate = PDAdmission::new("control-secret".into()).unwrap();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    post(move |Json(body): Json<Value>| {
+                        let router = router.clone();
+                        async move {
+                            router
+                                .route_managed_chat(None, serde_json::to_vec(&body).unwrap().into())
+                                .await
+                        }
+                    }),
+                )
+                .merge(pd_admission::routes(Some(gate.clone())))
+                .layer(from_fn_with_state(Some(gate), pd_admission::middleware));
+            let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(
+                HttpRequest::builder().method("POST").uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"messages":[],"stream":false,"nemo_rl_capture":{"phase":"decode"}}"#)).unwrap()
+            )).await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[pd_admission::WEIGHT_VERSION_HEADER], "0");
+            // Draining must finish before downstream reads any of the response.
+            let drain = app.clone().oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/nemo_rl/admission")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer control-secret")
+                    .body(Body::from(r#"{"operation":"pause"}"#))
+                    .unwrap(),
+            );
+            let drained = tokio::time::timeout(Duration::from_secs(1), drain).await;
+            assert_eq!(prefill.load(), 0);
+            assert_eq!(decode.load(), 0);
+            server.abort();
+            decode_server.abort();
+            assert!(drained.is_ok(), "router drain blocked with idle engines and an unread client body (discovered={discovered})");
+            assert_eq!(drained.unwrap().unwrap().status(), StatusCode::OK);
+            let actual = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(actual, payload);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
         }
     }
 

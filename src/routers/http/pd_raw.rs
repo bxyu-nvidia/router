@@ -9,6 +9,7 @@ use std::{
     sync::Arc,
 };
 
+use super::pd_types::error_chain;
 use axum::{body::Body, response::Response};
 use serde::{ser::SerializeMap, Serialize, Serializer};
 use serde_json::{json, value::RawValue, Value};
@@ -143,32 +144,85 @@ pub(crate) fn is_capture_parent_rejection(response: &reqwest::Response) -> bool 
             .is_some_and(|value| value == "capture_parent_missing")
 }
 
-pub(crate) fn forward_capture_parent_rejection(
+pub(crate) async fn forward_capture_parent_rejection(
     response: reqwest::Response,
 ) -> Result<Response, String> {
-    let mut response = forward_response(response)?;
+    let mut response = forward_response(response).await?;
     response
         .extensions_mut()
         .insert(crate::pd_admission::RequestScopedFailure);
     Ok(response)
 }
 
-/// Forward an engine response, including errors and acknowledged commit receipts.
-pub(crate) fn forward_response(response: reqwest::Response) -> Result<Response, String> {
+/// Buffer a non-streaming response without decoding its JSON. Managed capture
+/// only supports non-streaming calls. Reading upstream to EOF here makes their
+/// admission lifetime independent of downstream backpressure: the admission
+/// bridge queues one Bytes chunk, then releases the guard before client delivery.
+/// Do not use this helper for SSE responses, which retain streaming semantics.
+pub(crate) async fn forward_response(response: reqwest::Response) -> Result<Response, String> {
     let mut builder = Response::builder().status(response.status());
     for (name, value) in response.headers() {
         if name != "content-length" && name != "transfer-encoding" && name != "content-encoding" {
             builder = builder.header(name, value);
         }
     }
-    builder
-        .body(Body::from_stream(response.bytes_stream()))
-        .map_err(|e| e.to_string())
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| format!("Failed to read PD response body: {}", error_chain(&error)))?;
+    builder.body(Body::from(bytes)).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn response_forwarding_waits_for_upstream_eof_without_parsing_json() {
+        use bytes::Bytes;
+        use futures_util::StreamExt;
+        use tokio::sync::mpsc;
+        use tokio_stream::wrappers::ReceiverStream;
+
+        let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+        let upstream = reqwest::Response::from(
+            http::Response::builder()
+                .status(400)
+                .header("x-vllm-capture-error", "test")
+                .body(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+                .unwrap(),
+        );
+        let response = forward_response(upstream);
+        tokio::pin!(response);
+        assert!(futures::poll!(&mut response).is_pending());
+        let raw = Bytes::from_static(br#"{"duplicate":1,"duplicate":2.0000000000000000001}"#);
+        tx.send(Ok(raw.clone())).await.unwrap();
+        // Even after all known bytes, the guard must wait for upstream EOF.
+        assert!(futures::poll!(&mut response).is_pending());
+        drop(tx);
+        let response = response.await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.headers()["x-vllm-capture-error"], "test");
+        let mut body = response.into_body().into_data_stream();
+        // One opaque chunk cannot fill the admission bridge's bounded queue.
+        assert_eq!(body.next().await.unwrap().unwrap(), raw);
+        assert!(body.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn response_forwarding_preserves_upstream_body_failure() {
+        use bytes::Bytes;
+        let chunks = vec![
+            Ok(Bytes::from_static(b"partial")),
+            Err(std::io::Error::other("upstream body disconnected")),
+        ];
+        let upstream = reqwest::Response::from(http::Response::new(reqwest::Body::wrap_stream(
+            futures_util::stream::iter(chunks),
+        )));
+        let error = forward_response(upstream).await.unwrap_err();
+        assert!(error.contains("Failed to read PD response body"));
+        assert!(error.contains("upstream body disconnected"), "{error}");
+    }
 
     #[test]
     fn engine_capture_passes_only_prefill_key_to_decode() {
