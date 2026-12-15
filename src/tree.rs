@@ -245,6 +245,11 @@ struct Node {
 #[derive(Debug)]
 pub struct Tree {
     root: NodeRef,
+    /// Inserts may run concurrently, but a leaf must not be removed underneath
+    /// an insertion that has already advanced past its parent. Maintenance takes
+    /// this exclusively for one leaf at a time, never for the full tree scan.
+    /// Acquire this before any node/map guard; lookups do not need it.
+    insertion_barrier: parking_lot::RwLock<()>,
     /// Per-tenant character count for size tracking. Using TenantId for consistency.
     pub tenant_char_count: DashMap<TenantId, usize>,
 }
@@ -355,11 +360,13 @@ impl Tree {
                 parent: RwLock::new(None),
                 last_tenant: parking_lot::RwLock::new(None),
             }),
+            insertion_barrier: parking_lot::RwLock::new(()),
             tenant_char_count: DashMap::with_shard_amount(ROOT_SHARD_COUNT),
         }
     }
 
     pub fn insert(&self, text: &str, tenant: &str) {
+        let _insertion = self.insertion_barrier.read();
         // Insert text into tree with given tenant
         // Use slice-based traversal to avoid Vec<char> allocation
 
@@ -602,8 +609,11 @@ impl Tree {
         // LRU eviction doesn't need perfect accuracy - approximate timestamps suffice.
         let epoch = get_epoch();
         if epoch & 0x7 == 0 {
-            curr.tenant_last_access_time
-                .insert(Arc::clone(&tenant), epoch);
+            // Refresh only an existing membership: eviction/removal may have
+            // deleted the selected tenant since the lookup began.
+            if let Some(mut timestamp) = curr.tenant_last_access_time.get_mut(tenant.as_ref()) {
+                *timestamp = epoch;
+            }
         }
 
         // Compute input char count directly from input text.
@@ -679,13 +689,8 @@ impl Tree {
 
         // Only update timestamp if we found a match for the specified tenant.
         // Update matched node only - ancestor propagation is unnecessary.
-        if curr
-            .tenant_last_access_time
-            .contains_key(tenant_id.as_ref())
-        {
-            let epoch = get_epoch();
-            curr.tenant_last_access_time
-                .insert(Arc::clone(&tenant_id), epoch);
+        if let Some(mut timestamp) = curr.tenant_last_access_time.get_mut(tenant_id.as_ref()) {
+            *timestamp = get_epoch();
         }
 
         // Build result from original input using char count
@@ -713,6 +718,46 @@ impl Tree {
             .filter(|(_, is_leaf)| *is_leaf)
             .map(|(tenant, _)| tenant)
             .collect()
+    }
+
+    /// Remove a membership only while it is a leaf for this tenant.
+    /// The caller holds insertion_barrier exclusively through parent promotion.
+    fn remove_leaf_tenant(&self, node: &NodeRef, tenant: &TenantId) -> bool {
+        if !node.tenant_last_access_time.contains_key(tenant.as_ref())
+            || node.children.iter().any(|child| {
+                child
+                    .value()
+                    .tenant_last_access_time
+                    .contains_key(tenant.as_ref())
+            })
+        {
+            return false;
+        }
+
+        let node_len = node.text.read().unwrap().char_count();
+        node.tenant_last_access_time.remove(tenant.as_ref());
+        if let Some(mut count) = self.tenant_char_count.get_mut(tenant.as_ref()) {
+            *count = count.saturating_sub(node_len);
+        }
+        // Drop both snapshot guards before acquiring the parent's map.
+        let parent = node.parent.read().unwrap().clone();
+        let first_char = node.text.read().unwrap().first_char();
+        if let (Some(parent), Some(first_char)) = (parent, first_char) {
+            Self::prune_empty_child(&parent, first_char, node);
+        }
+        true
+    }
+
+    /// Revalidate the snapshot under the parent's map lock. Never acquire a
+    /// child's text lock before this map: insertion takes them in the reverse
+    /// order. Callers exclude insertion with insertion_barrier as well, so an
+    /// insertion cannot extend a detached node after this emptiness check.
+    fn prune_empty_child(parent: &NodeRef, first_char: char, node: &NodeRef) {
+        parent.children.remove_if(&first_char, |_, child| {
+            Arc::ptr_eq(child, node)
+                && child.children.is_empty()
+                && child.tenant_last_access_time.is_empty()
+        });
     }
 
     pub fn evict_tenant_by_size(&self, max_size: usize) {
@@ -752,41 +797,19 @@ impl Tree {
                 }
             }
 
-            // Verify this node is still a leaf for this tenant (may have changed)
-            // A node is a leaf for a tenant if no children have that tenant
-            let is_still_leaf = node.tenant_last_access_time.contains_key(tenant.as_ref())
-                && !node.children.iter().any(|child| {
-                    child
-                        .value()
-                        .tenant_last_access_time
-                        .contains_key(tenant.as_ref())
-                });
-            if !is_still_leaf {
+            // No map guards may survive into this acquisition. Inserts stay
+            // concurrent; only this leaf mutation excludes them. The scan and
+            // heap construction above can run while requests keep inserting.
+            let _removal = self.insertion_barrier.write();
+            if self
+                .tenant_char_count
+                .get(tenant.as_ref())
+                .is_none_or(|size| *size <= max_size)
+                || !self.remove_leaf_tenant(&node, &tenant)
+            {
                 continue;
             }
-
-            // Decrement when removing tenant from node
-            let node_len = node.text.read().unwrap().char_count();
-            self.tenant_char_count
-                .entry(Arc::clone(&tenant))
-                .and_modify(|count| {
-                    *count = count.saturating_sub(node_len);
-                });
-
-            // Remove tenant from node
-            node.tenant_last_access_time.remove(tenant.as_ref());
-
-            // Get parent reference outside of the borrow scope
             let parent_opt = node.parent.read().unwrap().clone();
-
-            // Remove empty nodes
-            if node.children.is_empty() && node.tenant_last_access_time.is_empty() {
-                if let Some(ref parent) = parent_opt {
-                    if let Some(fc) = node.text.read().unwrap().first_char() {
-                        parent.children.remove(&fc);
-                    }
-                }
-            }
 
             // If parent has this tenant and no other children have it,
             // parent becomes a new leaf - add to priority queue
@@ -853,20 +876,13 @@ impl Tree {
 
         // 2. Start from the leaves and traverse up to the root, removing the tenant from each node
         while let Some(curr) = queue.pop_front() {
-            // Remove tenant from node
-            curr.tenant_last_access_time.remove(tenant_id.as_ref());
-
-            // Get parent reference outside of the borrow scope
-            let parent_opt = curr.parent.read().unwrap().clone();
-
-            // Remove empty nodes
-            if curr.children.is_empty() && curr.tenant_last_access_time.is_empty() {
-                if let Some(ref parent) = parent_opt {
-                    if let Some(fc) = curr.text.read().unwrap().first_char() {
-                        parent.children.remove(&fc);
-                    }
-                }
+            let _removal = self.insertion_barrier.write();
+            // The scan may be stale after a concurrent insertion or another
+            // maintenance pass. Revalidate and update accounting together.
+            if !self.remove_leaf_tenant(&curr, &tenant_id) {
+                continue;
             }
+            let parent_opt = curr.parent.read().unwrap().clone();
 
             // If parent has this tenant and no other children have it,
             // parent becomes a new leaf - add to queue
@@ -889,8 +905,11 @@ impl Tree {
             }
         }
 
-        // 3. Remove the tenant from the tenant_char_count map
-        self.tenant_char_count.remove(tenant_id.as_ref());
+        // A concurrent insertion may have reintroduced the tenant after the
+        // scan. Do not erase its live accounting or its root membership.
+        let _removal = self.insertion_barrier.write();
+        self.tenant_char_count
+            .remove_if(tenant_id.as_ref(), |_, count| *count == 0);
     }
 
     #[allow(dead_code)]
@@ -1008,6 +1027,154 @@ mod tests {
             .iter()
             .map(|entry| (entry.key().to_string(), *entry.value()))
             .collect()
+    }
+
+    #[test]
+    fn pruning_stale_child_does_not_remove_replacement_prefix() {
+        let tree = Tree::new();
+        tree.insert("abcdefgh", "old-worker");
+        let old_node = tree.root.children.get(&'a').unwrap().value().clone();
+        let old_parent = old_node.parent.read().unwrap().clone().unwrap();
+        let old_first_char = old_node.text.read().unwrap().first_char().unwrap();
+
+        // A split replaces the parent entry and reparents/contracts old_node.
+        tree.insert("abcdxyz", "new-worker");
+        let replacement = tree.root.children.get(&'a').unwrap().value().clone();
+        assert!(!Arc::ptr_eq(&old_node, &replacement));
+        let _removal = tree.insertion_barrier.write();
+        Tree::prune_empty_child(&old_parent, old_first_char, &old_node);
+        assert!(Arc::ptr_eq(
+            tree.root.children.get(&'a').unwrap().value(),
+            &replacement
+        ));
+        assert_eq!(tree.prefix_match_tenant("abcdxyz", "new-worker"), "abcdxyz");
+        assert_eq!(
+            get_maintained_counts(&tree),
+            tree.get_used_size_per_tenant()
+        );
+    }
+
+    #[test]
+    fn pruning_revalidates_membership_and_children() {
+        let tree = Tree::new();
+        tree.insert("abc", "worker");
+        let node = tree.root.children.get(&'a').unwrap().value().clone();
+        {
+            let _removal = tree.insertion_barrier.write();
+            Tree::prune_empty_child(&tree.root, 'a', &node);
+        }
+        assert!(
+            tree.root.children.contains_key(&'a'),
+            "live tenant was detached"
+        );
+        tree.insert("abcdef", "worker");
+        {
+            let _removal = tree.insertion_barrier.write();
+            node.tenant_last_access_time.clear();
+            Tree::prune_empty_child(&tree.root, 'a', &node);
+        }
+        assert!(
+            tree.root.children.contains_key(&'a'),
+            "nonempty subtree was detached"
+        );
+    }
+
+    #[test]
+    fn lookup_does_not_create_a_tenant_after_removal() {
+        let tree = Tree::new();
+        tree.insert("shared prefix", "worker");
+        tree.remove_tenant("worker");
+        // Exercise the probabilistic timestamp update as well as its cold path.
+        for _ in 0..256 {
+            assert_eq!(
+                tree.prefix_match_with_counts("shared prefix")
+                    .tenant
+                    .as_ref(),
+                "empty"
+            );
+            assert_eq!(tree.prefix_match_tenant("shared prefix", "worker"), "");
+        }
+        assert!(tree.root.tenant_last_access_time.is_empty());
+        assert!(tree.get_used_size_per_tenant().is_empty());
+        assert!(get_maintained_counts(&tree).is_empty());
+    }
+
+    #[test]
+    fn concurrent_splits_eviction_and_removal_preserve_accounting() {
+        use std::sync::{mpsc, Barrier};
+        let tree = Arc::new(Tree::new());
+        let start = Arc::new(Barrier::new(11));
+        let (done, completed) = mpsc::channel();
+        let mut handles = Vec::new();
+        for worker in 0..10 {
+            let tree = tree.clone();
+            let start = start.clone();
+            let done = done.clone();
+            handles.push(thread::spawn(move || {
+                start.wait();
+                for iteration in 0..1000 {
+                    match worker {
+                        8 => tree.evict_tenant_by_size(128),
+                        9 => tree.remove_tenant(&format!("worker-{}", iteration % 4)),
+                        _ => {
+                            // Same branch, variable split points, repeated
+                            // tenants, and non-ASCII boundaries.
+                            let text =
+                                format!("shared/{}界/{}", "a".repeat(iteration % 32), worker);
+                            let tenant = format!("worker-{}", worker % 4);
+                            tree.insert(&text, &tenant);
+                            tree.prefix_match_with_counts(&text);
+                            tree.prefix_match_tenant(&text, &tenant);
+                        }
+                    }
+                }
+                done.send(()).unwrap();
+            }));
+        }
+        start.wait();
+        for _ in 0..10 {
+            completed
+                .recv_timeout(Duration::from_secs(15))
+                .expect("cache-tree operation stalled");
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let maintained: HashMap<_, _> = get_maintained_counts(&tree)
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        let computed: HashMap<_, _> = tree
+            .get_used_size_per_tenant()
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        assert_eq!(
+            maintained, computed,
+            "concurrent mutation lost tenant accounting"
+        );
+        let mut nodes = vec![tree.root.clone()];
+        while let Some(parent) = nodes.pop() {
+            for child in parent.children.iter() {
+                assert_eq!(
+                    child.value().text.read().unwrap().first_char(),
+                    Some(*child.key())
+                );
+                assert!(Arc::ptr_eq(
+                    &child.value().parent.read().unwrap().clone().unwrap(),
+                    &parent
+                ));
+                nodes.push(child.value().clone());
+            }
+        }
+        tree.evict_tenant_by_size(0);
+        assert!(tree.root.children.is_empty());
+        tree.insert("shared/fresh", "new-worker");
+        assert_eq!(
+            tree.prefix_match_tenant("shared/fresh", "new-worker"),
+            "shared/fresh"
+        );
     }
 
     #[test]
