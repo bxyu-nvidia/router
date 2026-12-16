@@ -2,6 +2,8 @@
 // This module extends PdRouterBase to handle vLLM-specific two-stage processing
 use super::dp_utils;
 use super::logprobs_merge;
+use super::pd_capture;
+use super::pd_raw::{self, PdRequest};
 use super::pd_router::PdRouterBase;
 use super::pd_types::{error_chain, PDRouterError};
 use super::vllm_service_discovery::{MoriIOTransferMode, ServiceRegistry, ServiceType};
@@ -105,6 +107,60 @@ fn build_prefill_request_builder(
 }
 
 impl VllmPDRouter {
+    /// Sequential prefill has completed, but decode failed before response headers.
+    /// Abort this call before allowing RL to skip it. A failed abort remains fleet-fatal.
+    async fn abort_failed_managed_decode(
+        client: &reqwest::Client,
+        decode_base_url: &str,
+        decode_dp_rank: Option<usize>,
+        request_id: &str,
+        transport_error: &reqwest::Error,
+    ) -> Result<Response, String> {
+        let message = format!(
+            "Decode transport failed: endpoint={decode_base_url} request_id={request_id}: {}",
+            error_chain(transport_error)
+        );
+        error!("{message}");
+        // Chat frontends prefix the supplied X-Request-Id before engine registration.
+        // Never send an empty list: /abort_requests interprets it as abort-all.
+        let abort = client
+            .post(format!(
+                "{}/abort_requests",
+                decode_base_url.trim_end_matches('/')
+            ))
+            .header(
+                "Authorization",
+                format!(
+                    "Bearer {}",
+                    std::env::var("OPENAI_API_KEY").unwrap_or_default()
+                ),
+            )
+            .timeout(std::time::Duration::from_secs(10))
+            .json(&json!({"request_ids": [format!("chatcmpl-{request_id}")]}));
+        dp_utils::add_dp_rank_header(abort, decode_dp_rank)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(|error| format!("{message}; decode abort failed: {}", error_chain(&error)))?;
+
+        // Engine pause/refit still settles GPU work. This acknowledgement only ends
+        // the router's ownership; the failed attempt must never enter training.
+        let mut response = (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            [("x-vllm-capture-error", "decode_transport_error")],
+            axum::Json(json!({"error": {
+                "code": "decode_transport_error", "type": "InternalServerError",
+                "message": message, "request_id": request_id,
+                "decode_endpoint": decode_base_url
+            }})),
+        )
+            .into_response();
+        response
+            .extensions_mut()
+            .insert(crate::pd_admission::RequestScopedFailure);
+        Ok(response)
+    }
+
     /// Query the Mooncake bootstrap server on a prefill node to get engine_id per dp_rank.
     /// Retries with backoff since the prefill server may not be ready at router startup.
     async fn query_mooncake_bootstrap(
@@ -468,7 +524,8 @@ impl VllmPDRouter {
     /// - For other OpenAI endpoints (chat/completions): patch max_tokens, max_completion_tokens, min_tokens
     ///
     /// stream=false and stream_options removal are always applied at top level.
-    fn prepare_prefill_request(mut request: Value, path: &str) -> Value {
+    fn prepare_prefill_request(request: impl Into<PdRequest>, path: &str) -> PdRequest {
+        let mut request = request.into();
         if path.contains("inference/v1/generate") {
             // Generate API: max_tokens and min_tokens are in sampling_params
             if let Some(sampling_params) = request.get_mut("sampling_params") {
@@ -502,6 +559,7 @@ impl VllmPDRouter {
                 }
             }
         }
+        pd_capture::prepare_prefill(&mut request);
         // Force non-streaming for prefill to get JSON response with kv_transfer_params
         request["stream"] = json!(false);
         // Remove stream_options since we're setting stream=false
@@ -555,10 +613,11 @@ impl VllmPDRouter {
     /// Process vLLM request using pure service discovery
     async fn process_vllm_request(
         &self,
-        request_json: Value,
+        request_json: impl Into<PdRequest>,
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Response {
+        let request_json = request_json.into();
         debug!("Processing vLLM request for path: {}", path);
         debug!(
             "Request JSON: {}",
@@ -634,6 +693,8 @@ impl VllmPDRouter {
             decode_policy_name
         );
 
+        // The policy's serialized lookup key is no longer needed during inference.
+        drop(request_text);
         // Process two-stage vLLM request with discovered endpoints
         match self
             .process_vllm_two_stage_request_discovered(
@@ -675,6 +736,7 @@ impl VllmPDRouter {
         start_time: Instant,
         is_streaming: bool,
         needs_logprobs: bool,
+        managed: bool,
     ) -> Result<Response, String> {
         debug!(
             "Decode server responded with status: {}",
@@ -694,8 +756,12 @@ impl VllmPDRouter {
             RouterMetrics::record_pd_decode_error(decode_http);
         }
 
-        if needs_logprobs && !is_streaming {
-            debug!("Logprobs requested and non-streaming - merging prefill and decode logprobs");
+        if managed {
+            return pd_raw::forward_response(decode_response).await;
+        }
+
+        if needs_logprobs && !is_streaming && decode_response.status().is_success() {
+            debug!("Merging prefill metadata into non-streaming decode response");
 
             let status = decode_response.status();
             let resp_headers = decode_response.headers().clone();
@@ -709,8 +775,7 @@ impl VllmPDRouter {
 
             let empty_json = Value::Null;
             let prefill_json_ref = prefill_response_json.unwrap_or(&empty_json);
-            let merged = logprobs_merge::merge_logprobs_in_json(prefill_json_ref, &mut decode_json);
-            if merged {
+            if logprobs_merge::merge_logprobs_in_json(prefill_json_ref, &mut decode_json) {
                 debug!("Successfully merged logprobs from prefill and decode responses");
             } else {
                 warn!("No logprobs were merged (might be expected if logprobs not in response)");
@@ -721,7 +786,9 @@ impl VllmPDRouter {
 
             let mut response_builder = axum::http::Response::builder().status(status);
             for (name, value) in resp_headers.iter() {
-                response_builder = response_builder.header(name, value);
+                if name != "content-length" && name != "transfer-encoding" {
+                    response_builder = response_builder.header(name, value);
+                }
             }
             return response_builder
                 .body(axum::body::Body::from(merged_body))
@@ -743,7 +810,7 @@ impl VllmPDRouter {
             for (name, value) in decode_headers.iter() {
                 response_builder = response_builder.header(name, value);
             }
-            let body = axum::body::Body::from_stream(decode_response.bytes_stream());
+            let body = Body::from_stream(decode_response.bytes_stream());
             return response_builder.body(body).map_err(|e| {
                 format!(
                     "Failed to build streaming response from {}: {}",
@@ -770,12 +837,19 @@ impl VllmPDRouter {
     /// Two-stage request processing for vLLM disaggregated mode using discovered endpoints
     async fn process_vllm_two_stage_request_discovered(
         &self,
-        request_json: Value,
+        request_json: impl Into<PdRequest>,
         prefill_instance: &(String, String),
         decode_instance: &(String, String),
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Result<Response, String> {
+        let request_json = request_json.into();
+        if let Err(reason) =
+            request_json.validate_capture(path, matches!(self.kv_connector, KvConnector::Nixl))
+        {
+            return Ok((StatusCode::BAD_REQUEST, reason).into_response());
+        }
+
         let (prefill_http, prefill_zmq) = prefill_instance;
         let (decode_http, decode_zmq) = decode_instance;
 
@@ -838,7 +912,7 @@ impl VllmPDRouter {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let prefill_request_str = serde_json::to_string(&prefill_request)
+        let mut prefill_request_str = serde_json::to_string(&prefill_request)
             .map_err(|e| format!("Failed to serialize prefill request: {}", e))?;
 
         let prefill_request_url = format!("http://{}{}", prefill_base_http, path);
@@ -863,7 +937,7 @@ impl VllmPDRouter {
                     &request_id,
                     prefill_dp_rank,
                 )
-                .body(prefill_request_str.clone()),
+                .body(std::mem::take(&mut prefill_request_str)),
                 headers,
                 ClientRequestOptions {
                     method: "POST",
@@ -896,10 +970,20 @@ impl VllmPDRouter {
                 RouterMetrics::record_pd_prefill_error(prefill_http);
                 RouterMetrics::record_pd_request(path);
                 RouterMetrics::record_pd_request_duration(path, duration);
-                let error_body = prefill_response.text().await.unwrap_or_default();
+                // A rejected request never reached decode; preserve its status so
+                // managed admission does not mistake it for an uncertain drain.
+                if request_json.managed && pd_raw::is_capture_parent_rejection(&prefill_response) {
+                    return pd_raw::forward_capture_parent_rejection(prefill_response).await;
+                }
+                if prefill_status.is_client_error() {
+                    return pd_raw::forward_response(prefill_response).await;
+                }
+                let error_body = prefill_response.text().await.unwrap_or_else(|error| {
+                    format!("<failed to read error body: {}>", error_chain(&error))
+                });
                 return Err(format!(
-                    "Prefill server error {}: {}",
-                    prefill_status, error_body
+                    "Prefill server {} returned HTTP {}: {}",
+                    prefill_request_url, prefill_status, error_body
                 ));
             }
 
@@ -914,8 +998,7 @@ impl VllmPDRouter {
 
             debug!("Prefill response body: {}", prefill_response_text);
 
-            let prefill_json: Value = serde_json::from_str(&prefill_response_text)
-                .map_err(|e| format!("Failed to parse prefill response as JSON: {}", e))?;
+            let prefill_json = request_json.prefill(prefill_response_text.as_bytes())?;
 
             // Stop profiling on prefill server once we have its response.
             self.stop_profiling(&format!("http://{}", prefill_base_http))
@@ -926,6 +1009,10 @@ impl VllmPDRouter {
 
         // Prepare decode request
         let mut decode_request = request_json.clone();
+        pd_capture::prepare_decode(
+            &mut decode_request,
+            prefill_response_json.as_ref().unwrap_or(&Value::Null),
+        )?;
         let prefill_url_key = format!("http://{}", prefill_base_http);
         if let Some(params) = self
             .build_decode_kv_transfer_params(
@@ -1107,6 +1194,7 @@ impl VllmPDRouter {
                     start_time,
                     is_streaming,
                     needs_logprobs,
+                    request_json.managed,
                 )
                 .await;
         }
@@ -1131,6 +1219,16 @@ impl VllmPDRouter {
                 RouterMetrics::record_pd_request(path);
                 RouterMetrics::record_pd_request_duration(path, duration);
                 RouterMetrics::record_pd_prefill_request(prefill_http);
+                if request_json.managed {
+                    return Self::abort_failed_managed_decode(
+                        &self.http_client,
+                        &format!("http://{decode_base_http}"),
+                        decode_dp_rank,
+                        &request_id,
+                        &e,
+                    )
+                    .await;
+                }
                 return Err(format!(
                     "Decode request failed to {}: {}",
                     decode_http, full_error
@@ -1148,6 +1246,7 @@ impl VllmPDRouter {
             start_time,
             is_streaming,
             needs_logprobs,
+            request_json.managed,
         )
         .await
     }
@@ -1157,18 +1256,25 @@ impl VllmPDRouter {
     /// This function handles fine-grained load tracking: the prefill worker's load is only
     /// incremented during the prefill phase, and the decode worker's load is only incremented
     /// during the decode phase. This accurately reflects the sequential nature of PD disaggregation.
-    /// 
+    ///
     /// In practice, we increment the decode worker's load as soon as we enter this function to avoid
     /// heavy imbalances under high concurrency due to the same decode worker being selected while
     /// waiting for the prefill request to finish.
     async fn process_vllm_two_stage_request(
         &self,
-        original_request: Value,
+        original_request: impl Into<PdRequest>,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         path: &str,
         headers: Option<&HeaderMap>,
     ) -> Result<Response, PDRouterError> {
+        let original_request = original_request.into();
+        if let Err(reason) =
+            original_request.validate_capture(path, matches!(self.kv_connector, KvConnector::Nixl))
+        {
+            return Ok((StatusCode::BAD_REQUEST, reason).into_response());
+        }
+
         debug!("ENTERED process_vllm_two_stage_request method");
         let start_time = Instant::now();
         debug!(
@@ -1299,6 +1405,33 @@ impl VllmPDRouter {
             prefill_response.headers()
         );
 
+        let prefill_status = prefill_response.status();
+        if !prefill_status.is_success() {
+            RouterMetrics::record_pd_prefill_error(&prefill_base_url);
+            RouterMetrics::record_pd_request(path);
+            RouterMetrics::record_pd_request_duration(path, start_time.elapsed());
+            // No decode was dispatched for a rejected prefill request.
+            if original_request.managed && pd_raw::is_capture_parent_rejection(&prefill_response) {
+                return pd_raw::forward_capture_parent_rejection(prefill_response)
+                    .await
+                    .map_err(|message| PDRouterError::NetworkError { message });
+            }
+            if prefill_status.is_client_error() {
+                return pd_raw::forward_response(prefill_response)
+                    .await
+                    .map_err(|message| PDRouterError::NetworkError { message });
+            }
+            let error_body = prefill_response.text().await.unwrap_or_else(|error| {
+                format!("<failed to read error body: {}>", error_chain(&error))
+            });
+            return Err(PDRouterError::NetworkError {
+                message: format!(
+                    "Prefill server {} returned HTTP {}: {}",
+                    prefill_url, prefill_status, error_body
+                ),
+            });
+        }
+
         // Extract prefill response body to get kv_transfer_params
         let prefill_bytes = match prefill_response.bytes().await {
             Ok(bytes) => bytes,
@@ -1329,7 +1462,7 @@ impl VllmPDRouter {
         }
 
         // Parse prefill response to extract kv_transfer_params
-        let prefill_response_json: Value = match serde_json::from_slice(&prefill_bytes) {
+        let prefill_response_json = match original_request.prefill(&prefill_bytes) {
             Ok(json) => json,
             Err(e) => {
                 let duration = start_time.elapsed();
@@ -1342,6 +1475,7 @@ impl VllmPDRouter {
             }
         };
 
+        drop(prefill_bytes);
         // Extract kv_transfer_params from prefill response if present
         let kv_transfer_params = prefill_response_json.get("kv_transfer_params").cloned();
 
@@ -1365,6 +1499,8 @@ impl VllmPDRouter {
 
         // Stage 2: Prepare decode request with kv_transfer_params
         let mut decode_request = original_request.clone();
+        pd_capture::prepare_decode(&mut decode_request, &prefill_response_json)
+            .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
         if matches!(self.kv_connector, KvConnector::Mooncake) {
             // Mooncake: set decode params proactively from bootstrap info
             if let Some((bootstrap_addr, engine_id)) = self
@@ -1466,6 +1602,17 @@ impl VllmPDRouter {
                 RouterMetrics::record_pd_request(path);
                 RouterMetrics::record_pd_request_duration(path, duration);
                 RouterMetrics::record_pd_prefill_request(&prefill_base_url);
+                if original_request.managed {
+                    return Self::abort_failed_managed_decode(
+                        &self.pd_router.client,
+                        &decode_base_url,
+                        decode_dp_rank,
+                        &request_id,
+                        &e,
+                    )
+                    .await
+                    .map_err(|message| PDRouterError::NetworkError { message });
+                }
                 return Err(PDRouterError::NetworkError {
                     message: format!("Decode request failed to {}: {}", decode_url, full_error),
                 });
@@ -1506,9 +1653,15 @@ impl VllmPDRouter {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
+        if original_request.managed {
+            return pd_raw::forward_response(decode_response)
+                .await
+                .map_err(|message| PDRouterError::NetworkError { message });
+        }
+
         // If logprobs requested and non-streaming, merge prefill and decode logprobs
-        if needs_logprobs && !is_streaming {
-            debug!("Logprobs requested and non-streaming - merging prefill and decode logprobs");
+        if needs_logprobs && !is_streaming && status.is_success() {
+            debug!("Merging prefill metadata into non-streaming decode response");
 
             // Read decode response body
             let decode_body =
@@ -1529,9 +1682,7 @@ impl VllmPDRouter {
                 })?;
 
             // Merge logprobs from prefill into decode response
-            let merged =
-                logprobs_merge::merge_logprobs_in_json(&prefill_response_json, &mut decode_json);
-            if merged {
+            if logprobs_merge::merge_logprobs_in_json(&prefill_response_json, &mut decode_json) {
                 debug!("Successfully merged logprobs from prefill and decode responses");
             } else {
                 warn!("No logprobs were merged (might be expected if logprobs not in response)");
@@ -2269,7 +2420,40 @@ impl RouterTrait for VllmPDRouter {
         headers: Option<&HeaderMap>,
         path: &str,
         method: &Method,
-        body: serde_json::Value,
+        body: Value,
+    ) -> Response {
+        self.route_pd_request(headers, path, method, body.into())
+            .await
+    }
+
+    async fn route_managed_chat(
+        &self,
+        headers: Option<&HeaderMap>,
+        body: bytes::Bytes,
+    ) -> Response {
+        let request = match PdRequest::managed(&body) {
+            Ok(request) => request,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    format!("Invalid prepared chat: {error}"),
+                )
+                    .into_response()
+            }
+        };
+        drop(body);
+        self.route_pd_request(headers, "/v1/chat/completions", &Method::POST, request)
+            .await
+    }
+}
+
+impl VllmPDRouter {
+    async fn route_pd_request(
+        &self,
+        headers: Option<&HeaderMap>,
+        path: &str,
+        method: &Method,
+        body: PdRequest,
     ) -> Response {
         // Only handle POST requests for inference
         if *method != Method::POST {
@@ -2285,7 +2469,6 @@ impl RouterTrait for VllmPDRouter {
             method, path
         );
 
-        // Body is already a serde_json::Value, use it directly
         let request_json = body;
 
         if self.use_discovery {
@@ -2377,6 +2560,7 @@ impl RouterTrait for VllmPDRouter {
                 decode_worker.url()
             );
 
+            drop(request_text);
             // Execute two-stage processing
             match self
                 .process_vllm_two_stage_request(
@@ -2895,13 +3079,12 @@ mod tests {
         ];
 
         // Force cache-miss routing so selection is determined by worker load.
-        let policy = crate::policies::CacheAwarePolicy::with_config(
-            crate::policies::CacheAwareConfig {
+        let policy =
+            crate::policies::CacheAwarePolicy::with_config(crate::policies::CacheAwareConfig {
                 cache_threshold: 1.0,
                 eviction_interval_secs: 0,
                 ..Default::default()
-            },
-        );
+            });
         policy.init_workers(&decode_workers);
 
         let first_idx = policy
@@ -3017,5 +3200,744 @@ mod tests {
             0,
             "the prefill load must have been released at the transition"
         );
+    }
+    #[tokio::test]
+    async fn pd_prefill_http_error_preserves_cause_and_never_dispatches_decode() {
+        use axum::routing::post;
+        use tokio::net::TcpListener;
+
+        for discovered in [false, true] {
+            for (status, body) in [
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    r#"{"error":{"message":"finalize_capture: storage unavailable"}}"#,
+                ),
+                (StatusCode::BAD_GATEWAY, "prefill upstream failed"),
+            ] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let decode_calls = Arc::new(AtomicUsize::new(0));
+                let calls = decode_calls.clone();
+                let app = axum::Router::new().route(
+                    "/v1/chat/completions",
+                    post(move |axum::Json(request): axum::Json<Value>| {
+                        let calls = calls.clone();
+                        async move {
+                            if request["nemo_rl_capture"]["phase"] == "decode" {
+                                calls.fetch_add(1, Ordering::Relaxed);
+                            }
+                            (status, body)
+                        }
+                    }),
+                );
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let router = test_vllm_pd_router();
+                let request =
+                    PdRequest::managed(br#"{"messages":[],"nemo_rl_capture":{"phase":"decode"}}"#)
+                        .unwrap();
+                let url = format!("http://{address}");
+                let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                    url.clone(),
+                    WorkerType::Prefill {
+                        bootstrap_port: None,
+                    },
+                ));
+                let decode: Arc<dyn Worker> =
+                    Arc::new(BasicWorker::new(url.clone(), WorkerType::Decode));
+                let error = if discovered {
+                    router
+                        .process_vllm_two_stage_request_discovered(
+                            request,
+                            &(address.to_string(), "p".into()),
+                            &(address.to_string(), "d".into()),
+                            "/v1/chat/completions",
+                            None,
+                        )
+                        .await
+                        .unwrap_err()
+                } else {
+                    router
+                        .process_vllm_two_stage_request(
+                            request,
+                            prefill.clone(),
+                            decode.clone(),
+                            "/v1/chat/completions",
+                            None,
+                        )
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                };
+                server.abort();
+                assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
+                assert_eq!(prefill.load(), 0);
+                assert_eq!(decode.load(), 0);
+                assert!(error.contains(body), "prefill error was hidden: {error}");
+                assert!(
+                    error.contains(status.as_str()),
+                    "HTTP status was lost: {error}"
+                );
+                assert!(error.contains(&url), "prefill endpoint was lost: {error}");
+                assert!(!error.contains("acknowledged prefill key"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_drain_finishes_before_slow_client_consumes_response() {
+        use crate::pd_admission::{self, PDAdmission};
+        use axum::{http::Request as HttpRequest, middleware::from_fn_with_state, routing::post};
+        use bytes::Bytes;
+        use std::{convert::Infallible, time::Duration};
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        // Real HTTP P/D servers and routing; only GPU execution is replaced.
+        // Keep the downstream body alive but unread to exercise backpressure.
+        for discovered in [false, true] {
+            let payload = Bytes::from(format!(
+                r#"{{"choices":[{{"message":{{"content":"{}"}}}}],"ng_commit_coords":{{"disposition":"staged"}}}}"#,
+                "x".repeat(2 * 1024 * 1024)
+            ));
+            let engine_payload = payload.clone();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let engine_calls = calls.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let prefill_address = listener.local_addr().unwrap();
+            let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let decode_address = decode_listener.local_addr().unwrap();
+            let engine_app = axum::Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let payload = engine_payload.clone();
+                    engine_calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if body["nemo_rl_capture"]["phase"] == "prefill" {
+                            return Json(json!({"choices":[], "kv_transfer_params": {
+                                "nemo_rl_prefill_key":"stored-prefill"
+                            }}))
+                            .into_response();
+                        }
+                        // More than the admission bridge's eight queued chunks.
+                        let chunks: Vec<_> = (0..payload.len())
+                            .step_by(4096)
+                            .map(|offset| {
+                                Ok::<_, Infallible>(
+                                    payload.slice(offset..(offset + 4096).min(payload.len())),
+                                )
+                            })
+                            .collect();
+                        Response::new(Body::from_stream(futures_util::stream::iter(chunks)))
+                    }
+                }),
+            );
+            let decode_app = engine_app.clone();
+            let server =
+                tokio::spawn(async move { axum::serve(listener, engine_app).await.unwrap() });
+            let decode_server =
+                tokio::spawn(
+                    async move { axum::serve(decode_listener, decode_app).await.unwrap() },
+                );
+            let mut router = test_vllm_pd_router();
+            router.use_discovery = discovered;
+            let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                format!("http://{prefill_address}"),
+                WorkerType::Prefill {
+                    bootstrap_port: None,
+                },
+            ));
+            let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                format!("http://{decode_address}"),
+                WorkerType::Decode,
+            ));
+            router.worker_registry().register(prefill.clone());
+            router.worker_registry().register(decode.clone());
+            router.service_registry.register_service(
+                prefill_address.to_string(),
+                "p".into(),
+                ServiceType::Prefill,
+            );
+            router.service_registry.register_service(
+                decode_address.to_string(),
+                "d".into(),
+                ServiceType::Decode,
+            );
+            let router = Arc::new(router);
+            let gate = PDAdmission::new("control-secret".into()).unwrap();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/chat/completions",
+                    post(move |Json(body): Json<Value>| {
+                        let router = router.clone();
+                        async move {
+                            router
+                                .route_managed_chat(None, serde_json::to_vec(&body).unwrap().into())
+                                .await
+                        }
+                    }),
+                )
+                .merge(pd_admission::routes(Some(gate.clone())))
+                .layer(from_fn_with_state(Some(gate), pd_admission::middleware));
+            let response = tokio::time::timeout(Duration::from_secs(5), app.clone().oneshot(
+                HttpRequest::builder().method("POST").uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"messages":[],"stream":false,"nemo_rl_capture":{"phase":"decode"}}"#)).unwrap()
+            )).await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[pd_admission::WEIGHT_VERSION_HEADER], "0");
+            // Draining must finish before downstream reads any of the response.
+            let drain = app.clone().oneshot(
+                HttpRequest::builder()
+                    .method("POST")
+                    .uri("/nemo_rl/admission")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer control-secret")
+                    .body(Body::from(r#"{"operation":"pause"}"#))
+                    .unwrap(),
+            );
+            let drained = tokio::time::timeout(Duration::from_secs(1), drain).await;
+            assert_eq!(prefill.load(), 0);
+            assert_eq!(decode.load(), 0);
+            server.abort();
+            decode_server.abort();
+            assert!(drained.is_ok(), "router drain blocked with idle engines and an unread client body (discovered={discovered})");
+            assert_eq!(drained.unwrap().unwrap().status(), StatusCode::OK);
+            let actual = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(actual, payload);
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_decode_transport_failure_skips_only_after_abort() {
+        use crate::pd_admission::{self, PDAdmission};
+        use axum::{http::Request as HttpRequest, middleware::from_fn_with_state, routing::post};
+        use tokio::{io::AsyncReadExt, net::TcpListener};
+        use tower::ServiceExt;
+
+        for discovered in [false, true] {
+            for (managed, abort_status) in [
+                (true, StatusCode::OK),
+                (true, StatusCode::INTERNAL_SERVER_ERROR),
+                (false, StatusCode::OK),
+            ] {
+                for timeout in [false, true] {
+                    let prefill_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let prefill_address = prefill_listener.local_addr().unwrap();
+                    let prefill_app = axum::Router::new().route("/v1/chat/completions", post(|| async {
+                        Json(json!({"kv_transfer_params": {"nemo_rl_prefill_key":"stored-prefill"},"choices":[]}))
+                    }));
+                    let prefill_server = tokio::spawn(async move {
+                        axum::serve(prefill_listener, prefill_app).await.unwrap()
+                    });
+                    let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let decode_address = decode_listener.local_addr().unwrap();
+                    let aborts = Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let aborts_for_server = aborts.clone();
+                    let (request_id_tx, request_id_rx) = tokio::sync::oneshot::channel();
+                    let decode_server = tokio::spawn(async move {
+                        // Consume the first POST, then lose its transport before headers.
+                        // Later connections serve abort and the next independent request.
+                        let (mut stream, _) = decode_listener.accept().await.unwrap();
+                        let mut bytes = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let count = stream.read(&mut chunk).await.unwrap();
+                            assert!(count > 0);
+                            bytes.extend_from_slice(&chunk[..count]);
+                            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let headers = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+                        let header = |name: &str| {
+                            headers
+                                .lines()
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                                .unwrap()
+                                .1
+                                .trim()
+                                .to_string()
+                        };
+                        let content_length: usize = header("content-length").parse().unwrap();
+                        request_id_tx.send(header("x-request-id")).unwrap();
+                        while bytes.len() < header_end + content_length {
+                            let count = stream.read(&mut chunk).await.unwrap();
+                            assert!(count > 0);
+                            bytes.extend_from_slice(&chunk[..count]);
+                        }
+                        if timeout {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        }
+                        drop(stream);
+                        let app = axum::Router::new()
+                            .route(
+                                "/abort_requests",
+                                post(move |Json(body): Json<Value>| {
+                                    aborts_for_server.lock().unwrap().push(body);
+                                    async move { abort_status }
+                                }),
+                            )
+                            .route(
+                                "/v1/chat/completions",
+                                post(|| async {
+                                    Json(json!({"choices":[{"message":{"content":"ok"}}]}))
+                                }),
+                            );
+                        axum::serve(decode_listener, app).await.unwrap();
+                    });
+                    let mut router = test_vllm_pd_router();
+                    router.use_discovery = discovered;
+                    if timeout {
+                        let client = reqwest::Client::builder()
+                            .timeout(std::time::Duration::from_millis(100))
+                            .build()
+                            .unwrap();
+                        router.http_client = client.clone();
+                        router.pd_router.client = client;
+                    }
+                    let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                        format!("http://{prefill_address}"),
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                    ));
+                    let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                        format!("http://{decode_address}"),
+                        WorkerType::Decode,
+                    ));
+                    router.worker_registry().register(prefill.clone());
+                    router.worker_registry().register(decode.clone());
+                    router.service_registry.register_service(
+                        prefill_address.to_string(),
+                        "p".into(),
+                        ServiceType::Prefill,
+                    );
+                    router.service_registry.register_service(
+                        decode_address.to_string(),
+                        "d".into(),
+                        ServiceType::Decode,
+                    );
+                    let router = Arc::new(router);
+                    let gate = PDAdmission::new("control-secret".into()).unwrap();
+                    let app = axum::Router::new()
+                        .route(
+                            "/v1/chat/completions",
+                            post(move |Json(body): Json<Value>| {
+                                let router = router.clone();
+                                async move {
+                                    if managed {
+                                        router
+                                            .route_managed_chat(
+                                                None,
+                                                serde_json::to_vec(&body).unwrap().into(),
+                                            )
+                                            .await
+                                    } else {
+                                        router
+                                            .route_transparent(
+                                                None,
+                                                "/v1/chat/completions",
+                                                &Method::POST,
+                                                body,
+                                            )
+                                            .await
+                                    }
+                                }
+                            }),
+                        )
+                        .merge(pd_admission::routes(Some(gate.clone())))
+                        .layer(from_fn_with_state(Some(gate), pd_admission::middleware));
+                    let request = || {
+                        HttpRequest::builder().method("POST").uri("/v1/chat/completions")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({"model":"test","messages":[],"stream":false,"nemo_rl_capture":{"phase":"decode"}}).to_string())).unwrap()
+                    };
+                    let response = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        app.clone().oneshot(request()),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                    let scoped = managed && abort_status.is_success();
+                    assert_eq!(
+                        response.headers().get("x-vllm-capture-error").is_some(),
+                        scoped
+                    );
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let original_id = request_id_rx.await.unwrap();
+                    if scoped {
+                        let error = serde_json::from_slice::<Value>(&bytes).unwrap();
+                        assert_eq!(error["error"]["code"], "decode_transport_error");
+                        assert_eq!(error["error"]["request_id"], original_id);
+                        assert_eq!(
+                            error["error"]["decode_endpoint"],
+                            format!("http://{decode_address}")
+                        );
+                    }
+                    let expected_aborts = if managed {
+                        vec![json!({"request_ids":[format!("chatcmpl-{original_id}")]})]
+                    } else {
+                        vec![]
+                    };
+                    assert_eq!(*aborts.lock().unwrap(), expected_aborts);
+                    assert_eq!(prefill.load(), 0);
+                    assert_eq!(decode.load(), 0);
+                    // Unrelated requests continue only after acknowledged cleanup.
+                    let response = app.clone().oneshot(request()).await.unwrap();
+                    assert_eq!(
+                        response.status(),
+                        if scoped {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    );
+                    let _ = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    // The router must still support the existing refit control protocol.
+                    for operation in [
+                        json!({"operation":"pause"}),
+                        json!({"operation":"set_version","weight_version":1}),
+                        json!({"operation":"resume"}),
+                    ] {
+                        let response = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            app.clone().oneshot(
+                                HttpRequest::builder()
+                                    .method("POST")
+                                    .uri("/nemo_rl/admission")
+                                    .header("content-type", "application/json")
+                                    .header("authorization", "Bearer control-secret")
+                                    .body(Body::from(operation.to_string()))
+                                    .unwrap(),
+                            ),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert_eq!(
+                            response.status(),
+                            if scoped {
+                                StatusCode::OK
+                            } else {
+                                StatusCode::CONFLICT
+                            }
+                        );
+                    }
+                    prefill_server.abort();
+                    decode_server.abort();
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pd_prefill_rejection_preserves_status_and_admission_health() {
+        use crate::pd_admission::{self, PDAdmission};
+        use axum::{http::Request as HttpRequest, middleware::from_fn_with_state, routing::post};
+        use tokio::net::TcpListener;
+        use tower::ServiceExt;
+
+        const ERROR_BODY: &str = r#"{"error":{"message":"Input is too long: 264101 tokens exceeds 262144","type":"BadRequestError"}}"#;
+
+        for discovered in [false, true] {
+            for (managed, streaming) in [(false, false), (false, true), (true, false)] {
+                for (status, missing_parent) in [
+                    (StatusCode::BAD_REQUEST, false),
+                    (StatusCode::UNPROCESSABLE_ENTITY, false),
+                    (StatusCode::TOO_MANY_REQUESTS, false),
+                    (StatusCode::INTERNAL_SERVER_ERROR, false),
+                    (StatusCode::INTERNAL_SERVER_ERROR, true),
+                ] {
+                    let request_scoped = status.is_client_error() || (managed && missing_parent);
+                    let prefill_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let prefill_address = prefill_listener.local_addr().unwrap();
+                    let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let decode_address = decode_listener.local_addr().unwrap();
+                    let decode_calls = Arc::new(AtomicUsize::new(0));
+                    let calls = decode_calls.clone();
+                    let prefill_app = axum::Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| async move {
+                            if body["messages"][0]["content"] == "reject" {
+                                let mut response = (status, [("content-type", "application/json"), ("retry-after", "7")], ERROR_BODY).into_response();
+                                if missing_parent {
+                                    response.headers_mut().insert("x-vllm-capture-error", "capture_parent_missing".parse().unwrap());
+                                }
+                                response
+                            } else {
+                                Json(json!({"kv_transfer_params":{"remote_num_tokens":2,"nemo_rl_prefill_key":"stored-prefill"},"choices":[]})).into_response()
+                            }
+                        }));
+                    let decode_app = axum::Router::new().route(
+                        "/v1/chat/completions",
+                        post(move || {
+                            calls.fetch_add(1, Ordering::Relaxed);
+                            async { Json(json!({"choices":[{"message":{"content":"ok"}}]})) }
+                        }),
+                    );
+                    let prefill_server = tokio::spawn(async move {
+                        axum::serve(prefill_listener, prefill_app).await.unwrap()
+                    });
+                    let decode_server = tokio::spawn(async move {
+                        axum::serve(decode_listener, decode_app).await.unwrap()
+                    });
+                    let mut router = test_vllm_pd_router();
+                    router.use_discovery = discovered;
+                    let prefill: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                        format!("http://{prefill_address}"),
+                        WorkerType::Prefill {
+                            bootstrap_port: None,
+                        },
+                    ));
+                    let decode: Arc<dyn Worker> = Arc::new(BasicWorker::new(
+                        format!("http://{decode_address}"),
+                        WorkerType::Decode,
+                    ));
+                    router.worker_registry().register(prefill.clone());
+                    router.worker_registry().register(decode.clone());
+                    router.service_registry.register_service(
+                        prefill_address.to_string(),
+                        "p".into(),
+                        ServiceType::Prefill,
+                    );
+                    router.service_registry.register_service(
+                        decode_address.to_string(),
+                        "d".into(),
+                        ServiceType::Decode,
+                    );
+                    let router = Arc::new(router);
+                    let gate = PDAdmission::new("control-secret".into()).unwrap();
+                    let app = axum::Router::new()
+                        .route(
+                            "/v1/chat/completions",
+                            post(move |Json(body): Json<Value>| {
+                                let router = router.clone();
+                                async move {
+                                    if managed {
+                                        router
+                                            .route_managed_chat(
+                                                None,
+                                                serde_json::to_vec(&body).unwrap().into(),
+                                            )
+                                            .await
+                                    } else {
+                                        router
+                                            .route_transparent(
+                                                None,
+                                                "/v1/chat/completions",
+                                                &Method::POST,
+                                                body,
+                                            )
+                                            .await
+                                    }
+                                }
+                            }),
+                        )
+                        .merge(pd_admission::routes(Some(gate.clone())))
+                        .layer(from_fn_with_state(Some(gate), pd_admission::middleware));
+                    let request = |content: &str, stream: bool| {
+                        let mut body = json!({"model":"test","messages":[{"role":"user","content":content}],"max_tokens":8,"stream":stream});
+                        if managed {
+                            body["nemo_rl_capture"] = json!({"phase":"decode"});
+                        }
+                        HttpRequest::builder()
+                            .method("POST")
+                            .uri("/v1/chat/completions")
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap()
+                    };
+                    let response = app
+                        .clone()
+                        .oneshot(request("reject", streaming))
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), status);
+                    if request_scoped {
+                        assert_eq!(response.headers()["content-type"], "application/json");
+                        assert_eq!(response.headers()["retry-after"], "7");
+                    }
+                    if managed && missing_parent {
+                        assert_eq!(
+                            response.headers()["x-vllm-capture-error"],
+                            "capture_parent_missing"
+                        );
+                    }
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    if request_scoped {
+                        assert_eq!(bytes.as_ref(), ERROR_BODY.as_bytes());
+                    } else {
+                        assert!(std::str::from_utf8(&bytes).unwrap().contains(ERROR_BODY));
+                    }
+                    assert_eq!(decode_calls.load(Ordering::Relaxed), 0);
+                    assert_eq!(prefill.load(), 0);
+                    assert_eq!(decode.load(), 0);
+
+                    let response = app.clone().oneshot(request("ok", false)).await.unwrap();
+                    assert_eq!(
+                        response.status(),
+                        if request_scoped {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    );
+                    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    if request_scoped {
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&bytes).unwrap()["choices"][0]
+                                ["message"]["content"],
+                            "ok"
+                        );
+                    }
+                    assert_eq!(
+                        decode_calls.load(Ordering::Relaxed),
+                        usize::from(request_scoped)
+                    );
+                    let state_response = app
+                        .oneshot(
+                            HttpRequest::builder()
+                                .method("POST")
+                                .uri("/nemo_rl/admission")
+                                .header("authorization", "Bearer control-secret")
+                                .header("content-type", "application/json")
+                                .body(Body::from(r#"{"operation":"status"}"#))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(state_response.status(), StatusCode::OK);
+                    let state: Value = serde_json::from_slice(
+                        &axum::body::to_bytes(state_response.into_body(), usize::MAX)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(state["state"]["active"], 0);
+                    assert_eq!(state["state"]["failure"].is_null(), request_scoped);
+                    prefill_server.abort();
+                    decode_server.abort();
+                }
+            }
+        }
+    }
+
+    /// Exercise the real HTTP dispatch and response paths in both routing modes.
+    #[tokio::test]
+    async fn pd_chat_capture_http_forwards_engine_references_and_receipts() {
+        use axum::routing::post;
+        use axum::Json;
+        use tokio::net::TcpListener;
+        for discovered in [false, true] {
+            for managed in [false, true] {
+                let prefill_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let prefill_address = prefill_listener.local_addr().unwrap();
+                let decode_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let decode_address = decode_listener.local_addr().unwrap();
+                let prefill_app = axum::Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| async move {
+                    assert_eq!(body["stream"], false);
+                    assert_eq!(body["max_tokens"], 1);
+                    if managed {
+                        assert_eq!(body["nemo_rl_capture"]["phase"], "prefill");
+                        assert!(body.get("required_prefix_token_ids").is_none());
+                    } else {
+                        assert_eq!(body["required_prefix_token_ids"], json!([11, 12]));
+                    }
+                    Json(json!({"kv_transfer_params":{"remote_num_tokens":2,"nemo_rl_prefill_key":"stored-prefill"}, "choices":[]}))
+                }));
+                let mut expected = json!({"choices":[{"index":0,"message":{"content":"hello"},"finish_reason":"stop"}]});
+                if managed {
+                    expected["ng_commit_coords"] =
+                        json!({"disposition":"staged","staging_key":"stored-decode"});
+                }
+                let response_json = expected.clone();
+                let decode_app = axum::Router::new().route(
+                    "/v1/chat/completions",
+                    post(move |Json(body): Json<Value>| {
+                        let response = response_json.clone();
+                        async move {
+                            assert_eq!(body["max_tokens"], 8);
+                            assert_eq!(body["kv_transfer_params"]["remote_num_tokens"], 2);
+                            if managed {
+                                assert_eq!(body["nemo_rl_capture"]["phase"], "decode");
+                                assert_eq!(
+                                    body["nemo_rl_capture"]["prefill_key"],
+                                    "stored-prefill"
+                                );
+                            } else {
+                                assert_eq!(body["required_prefix_token_ids"], json!([11, 12]));
+                            }
+                            Json(response)
+                        }
+                    }),
+                );
+                let prefill_server = tokio::spawn(async move {
+                    axum::serve(prefill_listener, prefill_app).await.unwrap()
+                });
+                let decode_server =
+                    tokio::spawn(
+                        async move { axum::serve(decode_listener, decode_app).await.unwrap() },
+                    );
+                let router = test_vllm_pd_router();
+                let mut body = json!({"model":"test","messages":[{"role":"user","content":"hello"}],"max_tokens":8});
+                let request = if managed {
+                    body["nemo_rl_capture"] = json!({"phase":"decode"});
+                    PdRequest::managed(&serde_json::to_vec(&body).unwrap()).unwrap()
+                } else {
+                    body["required_prefix_token_ids"] = json!([11, 12]);
+                    body.into()
+                };
+                let response = if discovered {
+                    router
+                        .process_vllm_two_stage_request_discovered(
+                            request,
+                            &(prefill_address.to_string(), "p".into()),
+                            &(decode_address.to_string(), "d".into()),
+                            "/v1/chat/completions",
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                } else {
+                    router
+                        .process_vllm_two_stage_request(
+                            request,
+                            Arc::new(BasicWorker::new(
+                                format!("http://{prefill_address}"),
+                                WorkerType::Prefill {
+                                    bootstrap_port: None,
+                                },
+                            )),
+                            Arc::new(BasicWorker::new(
+                                format!("http://{decode_address}"),
+                                WorkerType::Decode,
+                            )),
+                            "/v1/chat/completions",
+                            None,
+                        )
+                        .await
+                        .unwrap()
+                };
+                assert_eq!(response.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
+                prefill_server.abort();
+                decode_server.abort();
+            }
+        }
     }
 }
